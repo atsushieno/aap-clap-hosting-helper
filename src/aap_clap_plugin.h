@@ -10,6 +10,8 @@
 #include <aap/ext/parameters.h>
 #include <aap/ext/presets.h>
 #include <aap/ext/gui.h>
+#include <aap/ext/latency.h>
+#include <aap/ext/tail.h>
 #include "buffer_bridge.h"
 
 #include <atomic>
@@ -97,6 +99,18 @@ protected:
     void paramsFlush(const clap_input_events*  in,
                      const clap_output_events* out) noexcept override;
 
+    // clap_plugin_latency
+    bool implementsLatency() const noexcept override {
+        return _instance->getPluginInformation()->hasExtension(AAP_LATENCY_EXTENSION_URI);
+    }
+    uint32_t latencyGet() const noexcept override { return _latency.load(); }
+
+    // clap_plugin_tail
+    bool implementsTail() const noexcept override {
+        return _instance->getPluginInformation()->hasExtension(AAP_TAIL_EXTENSION_URI);
+    }
+    uint32_t tailGet() const noexcept override { return _tail_state->samples.load(); }
+
     // clap_plugin_state
     bool implementsState() const noexcept override;
     bool stateSave(const clap_ostream* stream) noexcept override;
@@ -174,6 +188,40 @@ private:
     std::atomic<uint32_t> _pending_bus_changes{0};
     // Set when the plugin published new parameter metadata, applied on the main thread.
     std::atomic<bool> _pending_param_changes{false};
+
+    // The latency that CLAP hosts read; it is queried in activate(), as CLAP lets it change there.
+    std::atomic<uint32_t> _latency{0};
+    // Set by the plugin's latency notification, applied on the main thread.
+    std::atomic<bool> _pending_latency_change{false};
+    // The C struct comes first so that the notification can recover the plugin from it.
+    struct LatencyHostExtension {
+        aap_latency_host_extension_t ext;
+        AapClapPlugin*               owner;
+    } _latency_host_extension{};
+    static void notifyLatencyChanged(aap_latency_host_extension_t* ext, AndroidAudioPluginHost* host);
+    uint32_t queryLatency();
+    void     applyLatencyChange();
+
+    // The tail that CLAP hosts read, in samples (INT32_MAX or more is infinite). Shared with
+    // asynchronous tail queries, which may outlive the plugin.
+    struct TailState {
+        std::atomic<uint32_t> samples{0};
+        std::atomic<double>   sample_rate{0};
+        // Set when the tail changed, reported to the host from process() (CLAP: audio thread).
+        std::atomic<bool>     changed{false};
+        void update(double seconds);
+    };
+    std::shared_ptr<TailState> _tail_state{std::make_shared<TailState>()};
+    // Set by the plugin's tail notification, applied on the main thread.
+    std::atomic<bool> _pending_tail_change{false};
+    // The C struct comes first so that the notification can recover the plugin from it.
+    struct TailHostExtension {
+        aap_tail_host_extension_t ext;
+        AapClapPlugin*            owner;
+    } _tail_host_extension{};
+    static void notifyTailLengthChanged(aap_tail_host_extension_t* ext, AndroidAudioPluginHost* host);
+    void     refreshTailLength();
+    void     applyTailChange();
 
     // Helpers
     std::vector<aap_parameter_info_t> buildParameterCache();

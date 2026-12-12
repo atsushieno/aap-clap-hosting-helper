@@ -7,10 +7,12 @@
 #include <aap/ext/gui.h>
 #include <aap/core/android/android-application-context.h>
 #include <jni.h>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
 #include <thread>
+#include <type_traits>
 
 // Reserve enough UMP scratch space for one full block of CLAP events.
 // 64 CLAP events × 16 bytes (max UMP packet) = 1024 bytes. We use 4096 to be safe.
@@ -37,8 +39,10 @@ AapClapPlugin::~AapClapPlugin() {
         std::lock_guard<std::mutex> lock{_gui_size_query->mutex};
         _gui_size_query->host = nullptr;
     }
-    if (_instance)
+    if (_instance) {
         _instance->setBusesChangedHandler({});
+        _instance->getHostExtension = nullptr;
+    }
     if (_client && _instance) {
         _client->destroyInstance(_instance);
         _instance = nullptr;
@@ -67,6 +71,26 @@ bool AapClapPlugin::init() noexcept {
         _host.requestCallback();
     };
 
+    // Invoked on an AAPXS worker thread; the tail length is queried again on the main thread.
+    static_assert(std::is_standard_layout_v<TailHostExtension>);
+    _tail_host_extension = {{nullptr, notifyTailLengthChanged}, this};
+    if (implementsTail())
+        _instance->getHostExtension = [this, previous = _instance->getHostExtension](aap::RemotePluginInstance* instance, uint8_t urid, const char* uri) -> void* {
+            if (uri && !strcmp(uri, AAP_TAIL_EXTENSION_URI))
+                return &_tail_host_extension.ext;
+            return previous ? previous(instance, urid, uri) : nullptr;
+        };
+
+    // Invoked on a Binder thread; the latency is queried again on the main thread.
+    static_assert(std::is_standard_layout_v<LatencyHostExtension>);
+    _latency_host_extension = {{nullptr, notifyLatencyChanged}, this};
+    if (implementsLatency())
+        _instance->getHostExtension = [this, previous = _instance->getHostExtension](aap::RemotePluginInstance* instance, uint8_t urid, const char* uri) -> void* {
+            if (uri && !strcmp(uri, AAP_LATENCY_EXTENSION_URI))
+                return &_latency_host_extension.ext;
+            return previous ? previous(instance, urid, uri) : nullptr;
+        };
+
     _param_cache = buildParameterCache();
     _param_values.clear();
     _param_values.reserve(_param_cache.size());
@@ -94,8 +118,82 @@ bool AapClapPlugin::activate(double sample_rate,
     }
     if (_instance->getInstanceState() != aap::PLUGIN_INSTANTIATION_STATE_INACTIVE)
         return false;
+    // Not active yet, so the query goes through Binder and can be waited for.
+    if (implementsTail()) {
+        _tail_state->sample_rate.store(sample_rate);
+        auto result = _instance->getStandardExtensions().getTailLength();
+        if (result.isOk())
+            _tail_state->update(result.value);
+        else
+            log(CLAP_LOG_WARNING, ("Could not get the plugin tail length: " + result.error).c_str());
+    }
+    // CLAP lets the latency change only here, which is where AAP plugins also decide it.
+    if (implementsLatency()) {
+        auto latency = queryLatency();
+        _pending_latency_change.store(false);
+        if (_latency.exchange(latency) != latency && _host.canUseLatency())
+            _host.latencyChanged();
+    }
     _instance->activate();
     return true;
+}
+
+void AapClapPlugin::TailState::update(double seconds) {
+    auto rate = sample_rate.load();
+    auto length = seconds * rate;
+    uint32_t value = !(length > 0) ? 0 : length >= (double) INT32_MAX ? (uint32_t) INT32_MAX : (uint32_t) std::ceil(length);
+    if (samples.exchange(value) != value)
+        changed.store(true);
+}
+
+void AapClapPlugin::notifyTailLengthChanged(aap_tail_host_extension_t* ext, AndroidAudioPluginHost*) {
+    auto self = reinterpret_cast<TailHostExtension*>(ext)->owner;
+    self->_pending_tail_change.store(true);
+    self->_host.requestCallback();
+}
+
+void AapClapPlugin::refreshTailLength() {
+    auto* aapxs = _instance->getAAPXSDispatcher().getPluginAAPXSByUri(AAP_TAIL_EXTENSION_URI);
+    // Not dynamic_cast: this header-only type has its own RTTI in each library, and the client
+    // comes from libandroidaudioplugin. The standard registry creates this type for the URI.
+    auto* tail = aapxs ? static_cast<aap::xs::TailClientAAPXS*>(static_cast<aap::xs::TypedAAPXS*>(aapxs->typed_client)) : nullptr;
+    if (!tail)
+        return;
+    // Async: while active, the query travels on the audio cycle, so waiting here could stall.
+    tail->getTailLengthAsync([weak = std::weak_ptr<TailState>(_tail_state)](aap::Result<double> result) {
+        if (auto state = weak.lock(); state && result.isOk())
+            state->update(result.value);
+    });
+}
+
+// Before activation the sample rate is unknown, and activate() queries it anyway.
+void AapClapPlugin::applyTailChange() {
+    if (_pending_tail_change.exchange(false) && _tail_state->sample_rate.load() > 0)
+        refreshTailLength();
+}
+
+void AapClapPlugin::notifyLatencyChanged(aap_latency_host_extension_t* ext, AndroidAudioPluginHost*) {
+    auto self = reinterpret_cast<LatencyHostExtension*>(ext)->owner;
+    self->_pending_latency_change.store(true);
+    self->_host.requestCallback();
+}
+
+// Not for the audio thread: the query goes through Binder.
+uint32_t AapClapPlugin::queryLatency() {
+    auto result = _instance->getStandardExtensions().getLatency();
+    if (!result.isOk()) {
+        log(CLAP_LOG_WARNING, ("Could not get the plugin latency: " + result.error).c_str());
+        return _latency.load();
+    }
+    return (uint32_t) std::max(result.value, 0);
+}
+
+// CLAP hosts learn a new latency only by activating the plugin again.
+void AapClapPlugin::applyLatencyChange() {
+    if (!_pending_latency_change.exchange(false) || !isActive())
+        return; // activate() queries it anyway.
+    if (queryLatency() != _latency.load())
+        _host.requestRestart();
 }
 
 void AapClapPlugin::deactivate() noexcept {
@@ -105,6 +203,8 @@ void AapClapPlugin::deactivate() noexcept {
 }
 
 void AapClapPlugin::onMainThread() noexcept {
+    applyTailChange();
+    applyLatencyChange();
     applyParameterChanges();
     applyBusChanges();
     guiApplySizeQuery();
@@ -193,6 +293,9 @@ clap_process_status AapClapPlugin::process(const clap_process_t* p) noexcept {
     buffer_bridge::copy_aap_to_clap(aap_buf, p, _ports.audio_out);
 
     drainOutputEvents(p->out_events);
+
+    if (_tail_state->changed.exchange(false) && _host.canUseTail())
+        _host.tailChanged();
 
     return CLAP_PROCESS_CONTINUE;
 }
