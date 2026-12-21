@@ -11,6 +11,7 @@
 #include <aap/ext/presets.h>
 #include <aap/ext/gui.h>
 #include <aap/ext/latency.h>
+#include <aap/ext/offline-rendering.h>
 #include <aap/ext/tail.h>
 #include "buffer_bridge.h"
 
@@ -110,6 +111,12 @@ protected:
         return _instance->getPluginInformation()->hasExtension(AAP_TAIL_EXTENSION_URI);
     }
     uint32_t tailGet() const noexcept override { return _tail_state->samples.load(); }
+
+    bool implementsRender() const noexcept override {
+        return _instance->getPluginInformation()->hasExtension(AAP_OFFLINE_RENDERING_EXTENSION_URI);
+    }
+    bool renderHasHardRealtimeRequirement() noexcept override;
+    bool renderSetMode(clap_plugin_render_mode mode) noexcept override;
 
     // clap_plugin_state
     bool implementsState() const noexcept override;
@@ -222,6 +229,10 @@ private:
     static void notifyTailLengthChanged(aap_tail_host_extension_t* ext, AndroidAudioPluginHost* host);
     void     refreshTailLength();
     void     applyTailChange();
+
+    clap_plugin_render_mode _render_mode{CLAP_RENDER_REALTIME};
+    bool _realtime_processing_required{false};
+    void updateRealtimeRequirement();
 
     // Helpers
     std::vector<aap_parameter_info_t> buildParameterCache();

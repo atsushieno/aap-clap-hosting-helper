@@ -91,6 +91,9 @@ bool AapClapPlugin::init() noexcept {
             return previous ? previous(instance, urid, uri) : nullptr;
         };
 
+    if (implementsRender())
+        updateRealtimeRequirement();
+
     _param_cache = buildParameterCache();
     _param_values.clear();
     _param_values.reserve(_param_cache.size());
@@ -405,6 +408,37 @@ void AapClapPlugin::paramsFlush(const clap_input_events*  in,
     // Inject param events into UMP stream; a zero-frame process delivers them.
     if (in) injectInputEvents(in);
     if (out) drainOutputEvents(out);
+}
+
+void AapClapPlugin::updateRealtimeRequirement() {
+    auto result = _instance->getStandardExtensions().isRealtimeProcessingRequired();
+    if (result.isOk())
+        _realtime_processing_required = result.value;
+    else
+        log(CLAP_LOG_WARNING, ("Could not get the plugin realtime requirement: " + result.error).c_str());
+}
+
+bool AapClapPlugin::renderHasHardRealtimeRequirement() noexcept {
+    if (!isActive())
+        updateRealtimeRequirement();
+    return _realtime_processing_required;
+}
+
+bool AapClapPlugin::renderSetMode(clap_plugin_render_mode mode) noexcept {
+    if (isActive()) {
+        if (mode == _render_mode)
+            return true;
+        log(CLAP_LOG_WARNING, "The render mode can be changed only while the plugin is deactivated");
+        return false;
+    }
+    auto result = _instance->getStandardExtensions().setOfflineMode(
+            mode == CLAP_RENDER_OFFLINE ? AAP_OFFLINE_RENDERING_MODE_OFFLINE : AAP_OFFLINE_RENDERING_MODE_REALTIME);
+    if (!result.isOk() || result.value != AAP_OFFLINE_RENDERING_RESULT_OK) {
+        log(CLAP_LOG_ERROR, ("The plugin did not accept the render mode: " + result.error).c_str());
+        return false;
+    }
+    _render_mode = mode;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
