@@ -57,6 +57,7 @@ bool AapClapPlugin::init() noexcept {
     // completeInstantiation() and configurePorts() were already called by
     // PluginClient::createInstance(). Calling them again resets port state.
 
+    enableAllAudioBuses();
     _ports = buffer_bridge::build_port_layout(_instance);
     // Invoked on an AAP worker thread; CLAP audio-ports rescan has to happen on the main thread.
     _instance->setBusesChangedHandler([this](uint32_t flags) {
@@ -319,13 +320,108 @@ bool AapClapPlugin::audioPortsInfo(uint32_t index, bool isInput,
     const auto& bus = buses[index];
     info->id            = bus.id;
     info->flags         = bus.main ? CLAP_AUDIO_PORT_IS_MAIN : 0;
-    info->channel_count = (uint32_t) bus.port_indices.size();
+    info->channel_count = bus.channel_count;
     info->port_type     = bus.layout == AAP_BUS_LAYOUT_STEREO ? CLAP_PORT_STEREO
                         : bus.layout == AAP_BUS_LAYOUT_MONO ? CLAP_PORT_MONO
                         : nullptr;
     info->in_place_pair = CLAP_INVALID_ID;
     snprintf(info->name, sizeof(info->name), "%s", bus.name.c_str());
     return true;
+}
+
+bool AapClapPlugin::audioPortsActivationSetActive(bool is_input, uint32_t port_index,
+                                                  bool is_active, uint32_t sample_size) noexcept {
+    auto direction = is_input ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
+    if (port_index >= audioPortsCount(is_input) || (is_active && sample_size == 64))
+        return false;
+    auto bus = _instance->getBus(AAP_BUS_KIND_AUDIO, direction, (int32_t) port_index);
+    if (bus->isEnabled() == is_active)
+        return true;
+    auto error = _instance->setBusEnabled(bus->getId(), is_active);
+    if (!error.empty()) {
+        log(CLAP_LOG_WARNING, ("Could not change the audio port activation: " + error).c_str());
+        return false;
+    }
+    _ports = buffer_bridge::build_port_layout(_instance);
+    return true;
+}
+
+static std::string toAapBusLayout(const clap_audio_port_configuration_request& request, const buffer_bridge::AudioBus& bus) {
+    if (request.port_type && !strcmp(request.port_type, CLAP_PORT_MONO))
+        return request.channel_count == 1 ? AAP_BUS_LAYOUT_MONO : "";
+    if (request.port_type && !strcmp(request.port_type, CLAP_PORT_STEREO))
+        return request.channel_count == 2 ? AAP_BUS_LAYOUT_STEREO : "";
+    if (request.channel_count == 0 || request.channel_count > INT32_MAX || (request.port_type && *request.port_type))
+        return "";
+    return request.channel_count == bus.channel_count
+        ? bus.layout : aap::BusInformation::getDefaultLayoutForChannelCount((int32_t) request.channel_count);
+}
+
+bool AapClapPlugin::createLayoutRequest(const clap_audio_port_configuration_request* requests, uint32_t request_count,
+                                        aap_bus_layout_request_t& layout_request) const {
+    layout_request = {};
+    if (request_count > AAP_MAX_BUSES || (request_count > 0 && !requests))
+        return false;
+    for (uint32_t i = 0; i < request_count; i++) {
+        const auto& request = requests[i];
+        const auto& buses = request.is_input ? _ports.audio_in : _ports.audio_out;
+        if (request.port_index >= buses.size())
+            return false;
+        const auto& bus = buses[request.port_index];
+        const auto layout = toAapBusLayout(request, bus);
+        if (layout.empty() || layout.size() >= AAP_MAX_BUS_LAYOUT_CHARS)
+            return false;
+        if (layout == bus.layout && request.channel_count == bus.channel_count)
+            continue;
+        auto& entry = layout_request.buses[layout_request.count++];
+        entry.id = bus.id;
+        entry.channel_count = (int32_t) request.channel_count;
+        strcpy(entry.layout, layout.c_str());
+    }
+    return true;
+}
+
+bool AapClapPlugin::configurableAudioPortsCanApplyConfiguration(const clap_audio_port_configuration_request* requests,
+                                                                uint32_t request_count) const noexcept {
+    aap_bus_layout_request_t request;
+    if (!createLayoutRequest(requests, request_count, request))
+        return false;
+    if (request.count == 0)
+        return true;
+    auto supported = _instance->isBusLayoutSupported(request);
+    if (!supported.isOk())
+        log(CLAP_LOG_WARNING, ("Could not query the audio port configuration: " + supported.error).c_str());
+    return supported.isOk() && supported.value;
+}
+
+bool AapClapPlugin::configurableAudioPortsApplyConfiguration(const clap_audio_port_configuration_request* requests,
+                                                             uint32_t request_count) noexcept {
+    aap_bus_layout_request_t request;
+    if (!createLayoutRequest(requests, request_count, request))
+        return false;
+    if (request.count == 0)
+        return true;
+    auto error = _instance->applyBusLayout(request);
+    if (!error.empty()) {
+        log(CLAP_LOG_WARNING, ("Could not apply the audio port configuration: " + error).c_str());
+        return false;
+    }
+    _ports = buffer_bridge::build_port_layout(_instance);
+    return true;
+}
+
+void AapClapPlugin::enableAllAudioBuses() {
+    for (auto direction : {AAP_PORT_DIRECTION_INPUT, AAP_PORT_DIRECTION_OUTPUT}) {
+        for (int32_t b = 0; b < _instance->getNumBuses(AAP_BUS_KIND_AUDIO, direction); b++) {
+            auto bus = _instance->getBus(AAP_BUS_KIND_AUDIO, direction, b);
+            if (bus->isEnabled())
+                continue;
+            std::string name = bus->getName();
+            auto error = _instance->setBusEnabled(bus->getId(), true);
+            if (!error.empty())
+                log(CLAP_LOG_WARNING, ("Could not enable the audio bus " + name + ": " + error).c_str());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

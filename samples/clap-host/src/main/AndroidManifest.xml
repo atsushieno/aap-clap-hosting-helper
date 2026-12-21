@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
-        android:label="CLAP Hosting Helper Sample"
+        android:label="AAP CLAP Host Sample"
         android:theme="@style/Theme.AppCompat">
         <activity
             android:name=".MainActivity"

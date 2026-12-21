@@ -10,6 +10,7 @@
 #include <aap-clap-hosting-helper/aap-clap-hosting-helper.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -104,6 +105,17 @@ bool openOboeStream(int32_t sampleRate, int32_t frameSize) {
     }
 
     return true;
+}
+
+bool changeAudioPortsWithStreamClosed(const std::function<bool()>& change) {
+    if (!engineIsLoaded()) return false;
+    bool accepted = false;
+    closeOboeStream();
+    if (!engineRestartPlugin([&] { accepted = change(); }) || !openOboeStream(s_sampleRate, s_frameSize)) {
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "Failed to restart the plugin");
+        return false;
+    }
+    return accepted;
 }
 
 } // namespace
@@ -291,6 +303,69 @@ Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeIdle(
             __android_log_print(ANDROID_LOG_ERROR, TAG, "Failed to restart the plugin");
     }
     return paramsRescanned ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jobjectArray JNICALL
+Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeGetAudioPorts(
+        JNIEnv* env, jobject) {
+    auto ports = engineGetAudioPorts();
+    auto arr = env->NewObjectArray((jsize)ports.size(), env->FindClass("java/lang/String"), nullptr);
+    for (size_t i = 0; i < ports.size(); i++) {
+        std::string line = std::string(ports[i].isInput ? "in" : "out") + "|"
+                          + std::to_string(ports[i].index) + "|"
+                          + std::to_string(ports[i].channelCount) + "|"
+                          + (ports[i].active ? "active" : "inactive") + "|"
+                          + (ports[i].isMain ? "main" : "aux") + "|"
+                          + ports[i].name;
+        jstring str = env->NewStringUTF(line.c_str());
+        env->SetObjectArrayElement(arr, (jsize)i, str);
+        env->DeleteLocalRef(str);
+    }
+    return arr;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeTakeAudioPortsChanged(
+        JNIEnv*, jobject) {
+    return engineTakeAudioPortsChanged() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeCanChangeAudioPortActivation(
+        JNIEnv*, jobject) {
+    return engineCanChangeAudioPortActivation() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jintArray JNICALL
+Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeGetSupportedMainPortChannelCounts(
+        JNIEnv* env, jobject) {
+    auto supported = engineGetSupportedMainPortChannelCounts();
+    std::vector<jint> counts(supported.begin(), supported.end());
+    auto arr = env->NewIntArray((jsize)counts.size());
+    env->SetIntArrayRegion(arr, 0, (jsize)counts.size(), counts.data());
+    return arr;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeSetAudioPortActive(
+        JNIEnv*, jobject, jboolean isInput, jint index, jboolean active) {
+    return changeAudioPortsWithStreamClosed([=] {
+        return engineSetAudioPortActiveWhileDeactivated(isInput, (uint32_t)index, active);
+    }) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_org_androidaudioplugin_claphosting_sample_MainActivity_nativeSetMainPortChannelCount(
+        JNIEnv*, jobject, jint channelCount) {
+    return changeAudioPortsWithStreamClosed([=] {
+        return engineSetMainPortChannelCountWhileDeactivated((uint32_t)channelCount);
+    }) ? JNI_TRUE : JNI_FALSE;
 }
 
 // ---------------------------------------------------------------------------

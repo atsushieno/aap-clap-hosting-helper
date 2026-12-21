@@ -8,13 +8,17 @@
 #include <clap/helpers/plugin-proxy.hxx>
 #include <clap/helpers/event-list.hh>
 #include <clap/factory/preset-discovery.h>
+#include <clap/ext/audio-ports-activation.h>
+#include <clap/ext/configurable-audio-ports.h>
 #include <clap/ext/preset-load.h>
 
 #include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
+#include <utility>
 
 #define TAG "aap-clap-sample"
 
@@ -41,7 +45,7 @@ public:
         : clap::helpers::Host<
               clap::helpers::MisbehaviourHandler::Ignore,
               clap::helpers::CheckingLevel::Maximal>(
-              "CLAP Hosting Helper Sample", "AAP Developers", "", "0.1.0")
+              "AAP CLAP Host Sample", "AAP Developers", "", "0.1.0")
         , _mainThreadId(std::this_thread::get_id())
     {}
 
@@ -72,6 +76,7 @@ public:
     // The plugin UI size requested by the plugin (clap_host_gui.request_resize), consumed by
     // engineTakeGuiResizeRequest(). 0 = no request.
     std::atomic<uint64_t> guiResizeRequest{0};
+    std::atomic<bool> audioPortListRescanned{false};
 
 protected:
     void requestRestart() noexcept override {
@@ -85,6 +90,13 @@ protected:
     bool guiRequestResize(uint32_t width, uint32_t height) noexcept override {
         guiResizeRequest.store(((uint64_t) width << 32) | height);
         return true;
+    }
+
+    bool implementsAudioPorts() const noexcept override { return true; }
+    bool audioPortsIsRescanFlagSupported(uint32_t) noexcept override { return true; }
+    void audioPortsRescan(uint32_t flags) noexcept override {
+        if (flags & CLAP_AUDIO_PORTS_RESCAN_LIST)
+            audioPortListRescanned.store(true);
     }
 
     bool implementsParams() const noexcept override { return true; }
@@ -252,6 +264,11 @@ public:
     std::vector<clap_audio_buffer_t> clapAudioIn;
     std::vector<clap_audio_buffer_t> clapAudioOut;
 
+    std::vector<AudioPortInfoLine>      audioPorts;
+    std::set<std::pair<bool, clap_id>>  inactiveAudioPorts;
+    std::vector<uint32_t>               supportedMainPortChannelCounts;
+    bool                                audioPortsChanged = false;
+
     clap::helpers::EventList eventsIn{};
     clap::helpers::EventList eventsOut{};
 };
@@ -291,6 +308,89 @@ void setupAudioPorts(SamplePluginProxy* proxy, bool isInput,
     clapBufs.resize(ports.size());
     for (size_t i = 0; i < ports.size(); i++)
         clapBufs[i] = ports[i].buf;
+}
+
+template <typename T>
+const T* getPluginExtension(const SampleEngine* engine, const char* id) {
+    const clap_plugin_t* rawPlugin = engine->plugin->clapPlugin();
+    return static_cast<const T*>(rawPlugin->get_extension(rawPlugin, id));
+}
+
+uint32_t countAudioPorts(const SampleEngine* engine, bool isInput) {
+    return engine->plugin->canUseAudioPorts() ? engine->plugin->audioPortsCount(isInput) : 0;
+}
+
+bool setAudioPortActive(SampleEngine* engine, bool isInput, uint32_t index, bool active) {
+    auto* ext = getPluginExtension<clap_plugin_audio_ports_activation_t>(engine, CLAP_EXT_AUDIO_PORTS_ACTIVATION);
+    clap_audio_port_info_t info{};
+    if (!ext || index >= countAudioPorts(engine, isInput) || !engine->plugin->audioPortsGet(index, isInput, &info))
+        return false;
+    if (!ext->set_active(engine->plugin->clapPlugin(), isInput, index, active, 32))
+        return false;
+    if (active)
+        engine->inactiveAudioPorts.erase({isInput, info.id});
+    else
+        engine->inactiveAudioPorts.insert({isInput, info.id});
+    return true;
+}
+
+void restoreAudioPortActivation(SampleEngine* engine) {
+    const auto inactive = std::move(engine->inactiveAudioPorts);
+    engine->inactiveAudioPorts.clear();
+    for (bool isInput : {true, false}) {
+        for (uint32_t i = 0, n = countAudioPorts(engine, isInput); i < n; i++) {
+            clap_audio_port_info_t info{};
+            if (engine->plugin->audioPortsGet(i, isInput, &info))
+                setAudioPortActive(engine, isInput, i, inactive.count({isInput, info.id}) == 0);
+        }
+    }
+}
+
+std::vector<clap_audio_port_configuration_request_t> createMainPortRequests(const SampleEngine* engine,
+                                                                            uint32_t channelCount) {
+    std::vector<clap_audio_port_configuration_request_t> requests;
+    for (bool isInput : {true, false}) {
+        for (uint32_t i = 0, n = countAudioPorts(engine, isInput); i < n; i++) {
+            clap_audio_port_info_t info{};
+            if (engine->plugin->audioPortsGet(i, isInput, &info) && (info.flags & CLAP_AUDIO_PORT_IS_MAIN))
+                requests.push_back({isInput, i, channelCount,
+                                    channelCount == 1 ? CLAP_PORT_MONO : CLAP_PORT_STEREO, nullptr});
+        }
+    }
+    return requests;
+}
+
+void refreshAudioPorts(SampleEngine* engine) {
+    if (engine->host->audioPortListRescanned.exchange(false))
+        restoreAudioPortActivation(engine);
+
+    setupAudioPorts(engine->plugin.get(), true,  engine->frameSize, engine->audioIn,  engine->clapAudioIn);
+    setupAudioPorts(engine->plugin.get(), false, engine->frameSize, engine->audioOut, engine->clapAudioOut);
+
+    engine->audioPorts.clear();
+    for (bool isInput : {true, false}) {
+        auto& clapBufs = isInput ? engine->clapAudioIn : engine->clapAudioOut;
+        for (uint32_t i = 0, n = countAudioPorts(engine, isInput); i < n; i++) {
+            clap_audio_port_info_t info{};
+            if (!engine->plugin->audioPortsGet(i, isInput, &info)) continue;
+            const bool active = engine->inactiveAudioPorts.count({isInput, info.id}) == 0;
+            if (!active)
+                clapBufs[i].constant_mask = info.channel_count >= 64 ? UINT64_MAX : (1ULL << info.channel_count) - 1;
+            engine->audioPorts.push_back({isInput, i, info.name, info.channel_count, active,
+                                          (info.flags & CLAP_AUDIO_PORT_IS_MAIN) != 0});
+        }
+    }
+
+    engine->supportedMainPortChannelCounts.clear();
+    if (auto* ext = getPluginExtension<clap_plugin_configurable_audio_ports_t>(engine, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS)) {
+        for (uint32_t channelCount : {1u, 2u}) {
+            const auto requests = createMainPortRequests(engine, channelCount);
+            if (!requests.empty() &&
+                ext->can_apply_configuration(engine->plugin->clapPlugin(), requests.data(), (uint32_t)requests.size()))
+                engine->supportedMainPortChannelCounts.push_back(channelCount);
+        }
+    }
+    engine->audioPortsChanged = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -460,8 +560,7 @@ bool engineLoadPlugin(uint32_t entryIdx, uint32_t pluginIdx, int32_t sampleRate,
     __android_log_print(ANDROID_LOG_INFO, TAG, "Plugin hasGui=%s", engine->hasGui ? "true" : "false");
 
     // Query audio port layout via PluginProxy API and allocate sample buffers.
-    setupAudioPorts(engine->plugin.get(), true,  frameSize, engine->audioIn,  engine->clapAudioIn);
-    setupAudioPorts(engine->plugin.get(), false, frameSize, engine->audioOut, engine->clapAudioOut);
+    refreshAudioPorts(engine.get());
 
     if (!engine->plugin->activate((double)sampleRate, (uint32_t)frameSize, (uint32_t)frameSize)) {
         __android_log_print(ANDROID_LOG_ERROR, TAG, "plugin activate failed");
@@ -532,7 +631,7 @@ bool engineTakeRestartRequest() {
     return engine && engine->host->restartRequested.exchange(false);
 }
 
-bool engineRestartPlugin() {
+bool engineRestartPlugin(const std::function<void()>& changeWhileDeactivated) {
     SampleEngine* engine = s_engine;
     if (!engine) return false;
 
@@ -542,10 +641,11 @@ bool engineRestartPlugin() {
     // The plugin applies the changes that needed the restart in its main-thread callback.
     if (engine->host->callbackRequested.exchange(false))
         engine->plugin->onMainThread();
+    if (changeWhileDeactivated)
+        changeWhileDeactivated();
 
     // The audio ports may have changed as well.
-    setupAudioPorts(engine->plugin.get(), true,  engine->frameSize, engine->audioIn,  engine->clapAudioIn);
-    setupAudioPorts(engine->plugin.get(), false, engine->frameSize, engine->audioOut, engine->clapAudioOut);
+    refreshAudioPorts(engine);
 
     if (!engine->plugin->activate((double)engine->sampleRate, (uint32_t)engine->frameSize, (uint32_t)engine->frameSize)) {
         __android_log_print(ANDROID_LOG_ERROR, TAG, "plugin re-activate failed");
@@ -553,6 +653,35 @@ bool engineRestartPlugin() {
     }
     __android_log_print(ANDROID_LOG_INFO, TAG, "Plugin restarted");
     return true;
+}
+
+std::vector<AudioPortInfoLine> engineGetAudioPorts() {
+    return s_engine ? s_engine->audioPorts : std::vector<AudioPortInfoLine>{};
+}
+
+bool engineTakeAudioPortsChanged() {
+    return s_engine && std::exchange(s_engine->audioPortsChanged, false);
+}
+
+bool engineCanChangeAudioPortActivation() {
+    return s_engine && getPluginExtension<clap_plugin_audio_ports_activation_t>(s_engine, CLAP_EXT_AUDIO_PORTS_ACTIVATION);
+}
+
+std::vector<uint32_t> engineGetSupportedMainPortChannelCounts() {
+    return s_engine ? s_engine->supportedMainPortChannelCounts : std::vector<uint32_t>{};
+}
+
+bool engineSetAudioPortActiveWhileDeactivated(bool isInput, uint32_t index, bool active) {
+    return s_engine && setAudioPortActive(s_engine, isInput, index, active);
+}
+
+bool engineSetMainPortChannelCountWhileDeactivated(uint32_t channelCount) {
+    SampleEngine* engine = s_engine;
+    if (!engine || (channelCount != 1 && channelCount != 2)) return false;
+    auto* ext = getPluginExtension<clap_plugin_configurable_audio_ports_t>(engine, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS);
+    const auto requests = createMainPortRequests(engine, channelCount);
+    return ext && !requests.empty() &&
+           ext->apply_configuration(engine->plugin->clapPlugin(), requests.data(), (uint32_t)requests.size());
 }
 
 void engineMarkAudioThread() {

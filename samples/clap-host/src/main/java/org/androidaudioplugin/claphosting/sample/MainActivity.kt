@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -61,6 +62,7 @@ class MainActivity : ComponentActivity() {
 
     data class PluginEntry(val entryIdx: Int, val pluginIdx: Int, val label: String)
     data class ParamInfo(val id: Int, val name: String, val min: Float, val max: Float, val default: Float)
+    data class AudioPort(val isInput: Boolean, val index: Int, val channelCount: Int, val active: Boolean, val isMain: Boolean, val name: String)
     data class PresetItem(val name: String, val loadKey: String)
 
     @Volatile private var pluginLoaded = false
@@ -74,6 +76,9 @@ class MainActivity : ComponentActivity() {
     private val paramValues  = mutableStateListOf<Float>()
     private val presets      = mutableStateListOf<PresetItem>()
     private var selectedPresetIndex by mutableStateOf(-1)
+    private val audioPorts   = mutableStateListOf<AudioPort>()
+    private val mainPortChannelCounts = mutableStateListOf<Int>()
+    private var canChangeAudioPortActivation by mutableStateOf(false)
     // The plugin UI: its SurfaceView and content size (0 if the plugin does not tell it). null = hidden.
     data class PluginGui(val view: View, val contentWidth: Int, val contentHeight: Int)
     private var pluginGui by mutableStateOf<PluginGui?>(null)
@@ -145,6 +150,8 @@ class MainActivity : ComponentActivity() {
                         return@runOnUiThread
                     if (nativeIdle())
                         refreshParameters()
+                    if (nativeTakeAudioPortsChanged())
+                        refreshAudioPorts()
                     val size = IntArray(2)
                     if (nativeTakeGuiResizeRequest(size))
                         pluginGui = pluginGui?.copy(contentWidth = size[0], contentHeight = size[1])
@@ -197,6 +204,44 @@ class MainActivity : ComponentActivity() {
         statusText = "Parameters updated (${parsed.size})"
     }
 
+    private fun refreshAudioPorts() {
+        audioPorts.clear()
+        audioPorts.addAll(nativeGetAudioPorts().mapNotNull { s ->
+            val parts = s?.split("|", limit = 6) ?: return@mapNotNull null
+            if (parts.size < 6) return@mapNotNull null
+            AudioPort(
+                isInput      = parts[0] == "in",
+                index        = parts[1].toIntOrNull() ?: return@mapNotNull null,
+                channelCount = parts[2].toIntOrNull() ?: return@mapNotNull null,
+                active       = parts[3] == "active",
+                isMain       = parts[4] == "main",
+                name         = parts[5]
+            )
+        })
+        mainPortChannelCounts.clear()
+        mainPortChannelCounts.addAll(nativeGetSupportedMainPortChannelCounts().toList())
+        canChangeAudioPortActivation = nativeCanChangeAudioPortActivation()
+    }
+
+    private fun changeAudioPortActivation(port: AudioPort, active: Boolean) {
+        if (!pluginLoaded) return
+        val action = if (active) "activate" else "deactivate"
+        statusText = if (nativeSetAudioPortActive(port.isInput, port.index, active))
+            "Audio port ${action}d: ${port.name}"
+        else
+            "Failed to $action the audio port: ${port.name}"
+        refreshAudioPorts()
+    }
+
+    private fun changeMainPortLayout(channelCount: Int) {
+        if (!pluginLoaded) return
+        statusText = if (nativeSetMainPortChannelCount(channelCount))
+            "${mainChannelsTitle()}: ${channelLayoutLabel(channelCount)}"
+        else
+            "Failed to change ${mainChannelsTitle().lowercase()} to ${channelLayoutLabel(channelCount)}"
+        refreshAudioPorts()
+    }
+
     // ---------------------------------------------------------------------------
     // UI
     // ---------------------------------------------------------------------------
@@ -230,6 +275,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 PresetSelector()
+                AudioPortsPanel()
                 DiatonicKeyboardWithControllers(
                     noteOnStates = noteOnStates.toList(),
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -320,6 +366,93 @@ class MainActivity : ComponentActivity() {
                             }.start()
                         }
                     )
+                }
+            }
+        }
+    }
+
+    private fun channelLayoutLabel(channelCount: Int) = when (channelCount) {
+        1 -> "1 (mono)"
+        2 -> "2 (stereo)"
+        else -> "$channelCount"
+    }
+
+    private fun mainChannelsTitle(): String {
+        val mainPorts = audioPorts.filter { it.isMain }
+        return when {
+            mainPorts.all { it.isInput } -> "Input channels"
+            mainPorts.none { it.isInput } -> "Output channels"
+            else -> "Input/output channels"
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun MainChannelsSelector() {
+        val mainPorts = audioPorts.filter { it.isMain }
+        if (mainPorts.isEmpty()) return
+        var expanded by remember { mutableStateOf(false) }
+        val currentChannelCount = mainPorts.map { it.channelCount }.distinct().singleOrNull()
+        val label = currentChannelCount?.let { channelLayoutLabel(it) }
+            ?: mainPorts.joinToString(", ") { "${if (it.isInput) "Input" else "Output"} ${channelLayoutLabel(it.channelCount)}" }
+        val canChange = pluginLoaded && mainPortChannelCounts.any { it != currentChannelCount }
+
+        ExposedDropdownMenuBox(
+            expanded = expanded && canChange,
+            onExpandedChange = { expanded = it && canChange },
+            modifier = Modifier.padding(top = 8.dp)
+        ) {
+            TextField(
+                value = label,
+                onValueChange = {},
+                readOnly = true,
+                enabled = canChange,
+                label = { Text(mainChannelsTitle()) },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded && canChange) },
+                modifier = Modifier
+                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = canChange)
+                    .fillMaxWidth()
+            )
+            ExposedDropdownMenu(
+                expanded = expanded && canChange,
+                onDismissRequest = { expanded = false }
+            ) {
+                mainPortChannelCounts.forEach { channelCount ->
+                    DropdownMenuItem(
+                        text = { Text(channelLayoutLabel(channelCount), fontSize = 12.sp) },
+                        onClick = {
+                            expanded = false
+                            if (channelCount != currentChannelCount)
+                                changeMainPortLayout(channelCount)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun AudioPortsPanel() {
+        if (audioPorts.isEmpty()) return
+        MainChannelsSelector()
+        Text("Enabled audio ports", fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 100.dp)
+        ) {
+            items(audioPorts.size) { index ->
+                val port = audioPorts[index]
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = port.active,
+                        enabled = pluginLoaded && canChangeAudioPortActivation,
+                        onCheckedChange = { changeAudioPortActivation(port, it) }
+                    )
+                    val direction = if (port.isInput) "Input" else "Output"
+                    val channels = if (port.channelCount == 1) "1 channel" else "${port.channelCount} channels"
+                    Text("$direction: ${port.name}, $channels", fontSize = 11.sp)
                 }
             }
         }
@@ -429,6 +562,9 @@ class MainActivity : ComponentActivity() {
             params.clear()
             paramValues.clear()
             presets.clear()
+            audioPorts.clear()
+            mainPortChannelCounts.clear()
+            canChangeAudioPortActivation = false
             selectedPresetIndex = -1
             nativeUnloadPlugin()
             loadedPlugin = null
@@ -498,6 +634,12 @@ class MainActivity : ComponentActivity() {
     private external fun nativeHideGui()
     private external fun nativeTakeGuiResizeRequest(size: IntArray): Boolean
     private external fun nativeIdle(): Boolean
+    private external fun nativeGetAudioPorts(): Array<String?>
+    private external fun nativeTakeAudioPortsChanged(): Boolean
+    private external fun nativeCanChangeAudioPortActivation(): Boolean
+    private external fun nativeGetSupportedMainPortChannelCounts(): IntArray
+    private external fun nativeSetAudioPortActive(isInput: Boolean, index: Int, active: Boolean): Boolean
+    private external fun nativeSetMainPortChannelCount(channelCount: Int): Boolean
     private external fun nativeGetParameters(): Array<String?>
     private external fun nativeGetParameterValues(): FloatArray
     private external fun nativeGetParameterNotificationStats(): String

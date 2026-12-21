@@ -21,6 +21,7 @@
 // ---------------------------------------------------------------------------
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -69,7 +70,24 @@ bool engineTakeRestartRequest();
 // engineProcessBlock() calls). Stops processing if still started, deactivates the
 // plugin, lets it apply its pending changes, re-reads the audio ports and activates it again.
 // Returns false if the plugin failed to re-activate.
-bool engineRestartPlugin();
+bool engineRestartPlugin(const std::function<void()>& changeWhileDeactivated = {});
+
+struct AudioPortInfoLine {
+    bool        isInput;
+    uint32_t    index;
+    std::string name;
+    uint32_t    channelCount;
+    bool        active;
+    bool        isMain;
+};
+
+std::vector<AudioPortInfoLine> engineGetAudioPorts();
+bool                           engineTakeAudioPortsChanged();
+bool                           engineCanChangeAudioPortActivation();
+std::vector<uint32_t>          engineGetSupportedMainPortChannelCounts();
+
+bool engineSetAudioPortActiveWhileDeactivated(bool isInput, uint32_t index, bool active);
+bool engineSetMainPortChannelCountWhileDeactivated(uint32_t channelCount);
 
 // --- Audio-thread-only API --------------------------------------------------
 // Must all be invoked from the caller's audio callback thread, consistently

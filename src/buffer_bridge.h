@@ -20,6 +20,7 @@ struct AudioBus {
     std::string name{};
     std::string layout{};               // AAP bus layout tag e.g. "mono", "stereo"
     std::vector<int32_t> port_indices;  // AAP port index of each channel
+    uint32_t channel_count{0};
 };
 
 struct PortLayout {
@@ -33,7 +34,7 @@ inline std::vector<AudioBus> build_audio_buses(aap::PluginInstance* instance, aa
     std::vector<AudioBus> ret;
     for (int32_t b = 0, n = instance->getNumBuses(AAP_BUS_KIND_AUDIO, direction); b < n; b++) {
         auto bus = instance->getBus(AAP_BUS_KIND_AUDIO, direction, b);
-        AudioBus entry{bus->getId(), bus->getRole() == AAP_BUS_ROLE_MAIN, bus->getName(), bus->getLayout(), {}};
+        AudioBus entry{bus->getId(), bus->getRole() == AAP_BUS_ROLE_MAIN, bus->getName(), bus->getLayout(), {}, (uint32_t) bus->getLayoutChannelCount()};
         for (int32_t ch = 0, nc = bus->getChannelCount(); ch < nc; ch++)
             entry.port_indices.push_back(bus->getPortIndex(ch));
         ret.push_back(std::move(entry));
@@ -71,6 +72,15 @@ inline void copy_aap_to_clap(aap_buffer_t* aap,
                                const std::vector<AudioBus>& audio_out) {
     for (uint32_t bus = 0; bus < p->audio_outputs_count && bus < audio_out.size(); bus++) {
         const auto& ports = audio_out[bus].port_indices;
+        auto& output = p->audio_outputs[bus];
+        if (ports.empty()) {
+            for (uint32_t ch = 0; ch < output.channel_count; ch++)
+                if (output.data32[ch])
+                    memset(output.data32[ch], 0, p->frames_count * sizeof(float));
+            output.constant_mask = output.channel_count < 64 ? (1ULL << output.channel_count) - 1 : ~0ULL;
+            continue;
+        }
+        output.constant_mask = 0;
         for (uint32_t ch = 0; ch < p->audio_outputs[bus].channel_count && ch < ports.size(); ch++) {
             const void* src = aap->get_buffer(aap, ports[ch]);
             float* dst = p->audio_outputs[bus].data32[ch];

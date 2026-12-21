@@ -76,6 +76,16 @@ protected:
     bool audioPortsInfo(uint32_t index, bool isInput,
                         clap_audio_port_info* info) const noexcept override;
 
+    bool implementsAudioPortsActivation() const noexcept override { return _instance->isBusMode(); }
+    bool audioPortsActivationSetActive(bool is_input, uint32_t port_index,
+                                       bool is_active, uint32_t sample_size) noexcept override;
+
+    bool implementsConfigurableAudioPorts() const noexcept override { return _instance->isBusMode(); }
+    bool configurableAudioPortsCanApplyConfiguration(const clap_audio_port_configuration_request* requests,
+                                                     uint32_t request_count) const noexcept override;
+    bool configurableAudioPortsApplyConfiguration(const clap_audio_port_configuration_request* requests,
+                                                  uint32_t request_count) noexcept override;
+
     // clap_plugin_note_ports
     bool implementsNotePorts() const noexcept override {
         return _ports.midi_in >= 0 || _ports.midi_out >= 0;
@@ -238,6 +248,9 @@ private:
     std::vector<aap_parameter_info_t> buildParameterCache();
     void    applyParameterChanges();
     void    applyBusChanges();
+    void    enableAllAudioBuses();
+    bool    createLayoutRequest(const clap_audio_port_configuration_request* requests, uint32_t request_count,
+                                aap_bus_layout_request_t& layout_request) const;
     int32_t paramIndexById(clap_id id) const;
     bool    updateParamValue(clap_id id, double value);
     void    injectInputEvents(const clap_input_events* in);
