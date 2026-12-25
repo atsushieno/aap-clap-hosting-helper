@@ -135,6 +135,13 @@ fun PluginGuiWindow(
                 (maxAvailableHeightPx * INITIAL_MAX_HOST_FRACTION).toInt(), contentHeightPx, minDimensionPx)
         }
 
+        LaunchedEffect(constraints.maxWidth) {
+            viewportWidthPx = viewportWidthPx.coerceAtMost(maxViewportWidthPx)
+            viewportHeightPx = viewportHeightPx.coerceAtMost(maxViewportHeightPx)
+            offsetX = offsetX.coerceIn(0f, (maxAvailableWidthPx - viewportWidthPx).coerceAtLeast(0).toFloat())
+            offsetY = offsetY.coerceIn(0f, (maxAvailableHeightPx - viewportHeightPx).coerceAtLeast(0).toFloat())
+        }
+
         // The SurfaceView has to be in a live view tree with a display and layout params before
         // the plugin UI gets connected (gui.show()); connecting earlier races the
         // SurfaceControlViewHost setup and leaves the plugin surface blank.
