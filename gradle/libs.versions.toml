@@ -1,6 +1,6 @@
 [versions]
 
-aap-clap-hosting-helper = "0.1.2"
+aap-clap-hosting-helper = "0.2.0"
 aap-core = "0.13.0"
 
 android-compileSdk = "37"
